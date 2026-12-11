@@ -306,11 +306,23 @@ class wikiracer:
             params.update(data["continue"])
 
 
-def race(start, end, time_limit=TIME_LIMIT, progress=None):
-    """Returns [path_urls, message, all_paths]. path_urls is the shortest path
-    found (empty if none); all_paths holds up to MAX_PATHS routes, shortest first.
-    progress, if given, is called with a dict of stats as the search runs."""
+def race(start, end, time_limit=TIME_LIMIT, progress=None, advanced=False,
+         duration=30, max_extra_clicks=1, max_routes=500, should_stop=None):
+    """Returns [path_urls, message, all_paths, meet_indexes]. path_urls is the
+    shortest path found (empty if none); all_paths holds the routes found,
+    shortest first; meet_indexes[i] is where route i's forward half (from the
+    start) joins its backward half (from the target).
+
+    progress:    optional callback, called with a dict of stats as the search runs.
+    advanced:    keep searching for `duration` seconds (instead of stopping shortly
+                 after the first meeting point) and return every route found.
+    max_extra_clicks: in advanced mode, keep routes up to this many clicks longer
+                 than the shortest one.
+    max_routes:  in advanced mode, stop once this many meeting points are found.
+    should_stop: optional callable; returning True ends the search early and
+                 returns whatever has been found so far."""
     start_time = time.time()
+    stopped = False
 
     def report(status, **extra):
         if progress:
@@ -319,13 +331,13 @@ def race(start, end, time_limit=TIME_LIMIT, progress=None):
     report("Looking up articles")
     start = resolve_page(start)
     if start is None:
-        return [[], "Couldn't find the start article on Wikipedia.", []]
+        return [[], "Couldn't find the start article on Wikipedia.", [], []]
     end = resolve_page(end)
     if end is None:
-        return [[], "Couldn't find the target article on Wikipedia.", []]
+        return [[], "Couldn't find the target article on Wikipedia.", [], []]
 
     if start == end:
-        return [[start], "Start and target are the same article.", [[start]]]
+        return [[start], "Start and target are the same article.", [[start]], [0]]
 
     # initalize two instance of wiki race, one forward and one backward
     reverse = wikiracer(end, start, True)
@@ -338,10 +350,21 @@ def race(start, end, time_limit=TIME_LIMIT, progress=None):
     expanded = [0, 0]  # pages expanded by reverse, forward
     first_meeting_time = None
     expansions_since_meeting = 0
+    search_start = time.time()
+
+    def user_stopped():
+        nonlocal stopped
+        if should_stop and should_stop():
+            stopped = True
+        return stopped
 
     def enough_paths():
+        if user_stopped():
+            return True
         if first_meeting_time is None:
             return False
+        if advanced:
+            return time.time() - search_start > duration or len(meetings) >= max_routes
         return (len(meetings) >= MAX_PATHS * 3
                 or time.time() - first_meeting_time > EXTRA_SECONDS
                 or expansions_since_meeting > EXTRA_EXPANSIONS)
@@ -352,8 +375,14 @@ def race(start, end, time_limit=TIME_LIMIT, progress=None):
         nonlocal first_meeting_time
         expanded[side] += 1
         current = racer.queue.peek_left()
-        label = "Collecting alternative routes" if first_meeting_time else ("Backward" if side == 0 else "Forward")
-        report(f"{label}: {url_to_title(current)}", explored=sum(expanded), seen=len(hash), routes=len(meetings))
+        if advanced:
+            label = "Mapping the link graph"
+        elif first_meeting_time:
+            label = "Collecting alternative routes"
+        else:
+            label = "Backward" if side == 0 else "Forward"
+        report(f"{label}: {url_to_title(current)}", explored=sum(expanded), seen=len(hash),
+               routes=len(meetings), remaining=max(0, round(duration - (time.time() - search_start))) if advanced else None)
         for batch in racer.search():
             for link in batch:
                 if link not in hash:
@@ -367,16 +396,20 @@ def race(start, end, time_limit=TIME_LIMIT, progress=None):
                 return
 
     while True:
+        if user_stopped():
+            if meetings:
+                break
+            return [[], "Search stopped before any path was found.", [], []]
         if meetings and enough_paths():
             break
         if forward.is_exhausted() and reverse.is_exhausted():
             if meetings:
                 break
-            return [[], "No path exists between these articles.", []]
-        if time.time() - start_time > time_limit:
+            return [[], "No path exists between these articles.", [], []]
+        if time.time() - start_time > max(time_limit, duration + 60 if advanced else 0):
             if meetings:
                 break
-            return [[], f"Gave up after {time_limit} seconds without finding a path.", []]
+            return [[], f"Gave up after {round(time.time() - start_time)} seconds without finding a path.", [], []]
 
         if first_meeting_time is not None:
             expansions_since_meeting += 1
@@ -398,16 +431,26 @@ def race(start, end, time_limit=TIME_LIMIT, progress=None):
     unique = {}
     for m in meetings:
         path = build_path(m)
-        unique.setdefault(tuple(path), path)
-    all_paths = sorted(unique.values(), key=len)
-    shortest = len(all_paths[0])
-    # keep routes no more than one click longer than the best
-    all_paths = [p for p in all_paths if len(p) <= shortest + 1][:MAX_PATHS]
-    print("Meeting Links: ", [url_to_title(p[len(p) // 2]) for p in all_paths])
+        unique.setdefault(tuple(path), (path, len(forward.get_path(m)) - 1))
+    routes = sorted(unique.values(), key=lambda r: len(r[0]))
+    shortest = len(routes[0][0])
+    if advanced:
+        routes = [r for r in routes if len(r[0]) <= shortest + max_extra_clicks][:max_routes]
+    else:
+        # keep routes no more than one click longer than the best
+        routes = [r for r in routes if len(r[0]) <= shortest + 1][:MAX_PATHS]
+    all_paths = [r[0] for r in routes]
+    meet_indexes = [r[1] for r in routes]
+    print(f"Found {len(all_paths)} routes from {len(meetings)} meeting points")
 
     full_path = all_paths[0]
     clicks = len(full_path) - 1
     message = f"Found a {clicks}-click path in {round(end_time - start_time, 2)} seconds"
-    if len(all_paths) > 1:
+    if advanced:
+        message = (f"Mapped {len(all_paths)} route{'s' if len(all_paths) != 1 else ''} in "
+                   f"{round(end_time - start_time, 1)} seconds — shortest is {clicks} click{'s' if clicks != 1 else ''}")
+        if stopped:
+            message += " (stopped early)"
+    elif len(all_paths) > 1:
         message += f" (plus {len(all_paths) - 1} alternative route{'s' if len(all_paths) > 2 else ''})"
-    return [full_path, message, all_paths]
+    return [full_path, message, all_paths, meet_indexes]

@@ -16,19 +16,29 @@ JOBS_LOCK = threading.Lock()
 JOB_TTL = 30 * 60  # forget finished jobs after 30 minutes
 
 
-def run_job(job_id, start, end):
+def clamp(value, lo, hi, default):
+    try:
+        return max(lo, min(hi, int(value)))
+    except (TypeError, ValueError):
+        return default
+
+
+def run_job(job_id, start, end, options):
     job = JOBS[job_id]
 
     def progress(info):
         job["progress"] = info
 
     try:
-        path, message, all_paths = race(start, end, progress=progress)
+        path, message, all_paths, meets = race(start, end, progress=progress,
+                                       should_stop=lambda: job["stop"], **options)
         job["result"] = {
             "ok": bool(path),
             "message": message,
             "steps": [{"title": url_to_title(url), "url": url} for url in path],
             "paths": [[{"title": url_to_title(url), "url": url} for url in p] for p in all_paths],
+            "meets": meets,
+            "advanced": options["advanced"],
         }
     except Exception as e:  # never leave the page polling forever
         print(f"Race failed: {e!r}")
@@ -57,11 +67,17 @@ def start_race():
     if not start or not end:
         return jsonify({"error": "Enter both a start and a target article."}), 400
 
+    options = {"advanced": bool(data.get("advanced"))}
+    if options["advanced"]:
+        options["duration"] = clamp(data.get("duration"), 5, 300, 30)
+        options["max_extra_clicks"] = clamp(data.get("max_extra_clicks"), 0, 3, 1)
+        options["max_routes"] = clamp(data.get("max_routes"), 10, 2000, 500)
+
     cleanup_jobs()
     job_id = uuid.uuid4().hex
     with JOBS_LOCK:
-        JOBS[job_id] = {"done": False, "progress": {"status": "Starting"}, "result": None, "finished_at": None}
-    threading.Thread(target=run_job, args=(job_id, start, end), daemon=True).start()
+        JOBS[job_id] = {"done": False, "stop": False, "progress": {"status": "Starting"}, "result": None, "finished_at": None}
+    threading.Thread(target=run_job, args=(job_id, start, end, options), daemon=True).start()
     return jsonify({"id": job_id})
 
 
@@ -71,6 +87,15 @@ def race_status(job_id):
     if job is None:
         return jsonify({"error": "Race not found. Please start a new one."}), 404
     return jsonify({"done": job["done"], "progress": job["progress"], "result": job["result"]})
+
+
+@app.route("/api/race/<job_id>/stop", methods=["POST"])
+def stop_race(job_id):
+    job = JOBS.get(job_id)
+    if job is None:
+        return jsonify({"error": "Race not found."}), 404
+    job["stop"] = True
+    return jsonify({"ok": True})
 
 
 if __name__ == "__main__":
