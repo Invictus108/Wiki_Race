@@ -111,6 +111,12 @@ MAX_CONTINUE_PAGES = 20
 # Give up on a race after this many seconds
 TIME_LIMIT = 600
 
+# After the first meeting point, keep searching briefly to collect alternative
+# routes for the graph view.
+MAX_PATHS = 8
+EXTRA_SECONDS = 10
+EXTRA_EXPANSIONS = 6
+
 SESSION = requests.Session()
 SESSION.headers.update({"User-Agent": USER_AGENT, "Accept-Encoding": "gzip"})
 
@@ -301,7 +307,8 @@ class wikiracer:
 
 
 def race(start, end, time_limit=TIME_LIMIT, progress=None):
-    """Returns [path_urls, message]. path_urls is empty if no path was found.
+    """Returns [path_urls, message, all_paths]. path_urls is the shortest path
+    found (empty if none); all_paths holds up to MAX_PATHS routes, shortest first.
     progress, if given, is called with a dict of stats as the search runs."""
     start_time = time.time()
 
@@ -312,13 +319,13 @@ def race(start, end, time_limit=TIME_LIMIT, progress=None):
     report("Looking up articles")
     start = resolve_page(start)
     if start is None:
-        return [[], "Couldn't find the start article on Wikipedia."]
+        return [[], "Couldn't find the start article on Wikipedia.", []]
     end = resolve_page(end)
     if end is None:
-        return [[], "Couldn't find the target article on Wikipedia."]
+        return [[], "Couldn't find the target article on Wikipedia.", []]
 
     if start == end:
-        return [[start], "Start and target are the same article."]
+        return [[start], "Start and target are the same article.", [[start]]]
 
     # initalize two instance of wiki race, one forward and one backward
     reverse = wikiracer(end, start, True)
@@ -327,48 +334,80 @@ def race(start, end, time_limit=TIME_LIMIT, progress=None):
     # 1 = seen by forward search, 0 = seen by reverse search.
     # Seed with the endpoints so a direct link (start -> end) is detected.
     hash = {start: 1, end: 0}
-    meeting = None
+    meetings = []      # every article where the two searches touched
     expanded = [0, 0]  # pages expanded by reverse, forward
+    first_meeting_time = None
+    expansions_since_meeting = 0
+
+    def enough_paths():
+        if first_meeting_time is None:
+            return False
+        return (len(meetings) >= MAX_PATHS * 3
+                or time.time() - first_meeting_time > EXTRA_SECONDS
+                or expansions_since_meeting > EXTRA_EXPANSIONS)
 
     def expand(racer, side):
-        """Run one search step for a side, checking for a meeting point after
-        every batch of links. side: 0 = reverse, 1 = forward."""
-        nonlocal meeting
+        """Run one search step for a side, recording every meeting point found.
+        side: 0 = reverse, 1 = forward."""
+        nonlocal first_meeting_time
         expanded[side] += 1
         current = racer.queue.peek_left()
-        report(f"{'Backward' if side == 0 else 'Forward'}: {url_to_title(current)}",
-               explored=sum(expanded), seen=len(hash))
+        label = "Collecting alternative routes" if first_meeting_time else ("Backward" if side == 0 else "Forward")
+        report(f"{label}: {url_to_title(current)}", explored=sum(expanded), seen=len(hash), routes=len(meetings))
         for batch in racer.search():
             for link in batch:
                 if link not in hash:
                     hash[link] = side
                 elif hash[link] != side:
                     # seen by the other side -> meeting point
-                    meeting = link
-                    return
-            if time.time() - start_time > time_limit:
+                    meetings.append(link)
+            if meetings and first_meeting_time is None:
+                first_meeting_time = time.time()
+            if enough_paths() or time.time() - start_time > time_limit:
                 return
 
-    while meeting is None:
+    while True:
+        if meetings and enough_paths():
+            break
         if forward.is_exhausted() and reverse.is_exhausted():
-            return [[], "No path exists between these articles."]
+            if meetings:
+                break
+            return [[], "No path exists between these articles.", []]
         if time.time() - start_time > time_limit:
-            return [[], f"Gave up after {time_limit} seconds without finding a path."]
+            if meetings:
+                break
+            return [[], f"Gave up after {time_limit} seconds without finding a path.", []]
 
+        if first_meeting_time is not None:
+            expansions_since_meeting += 1
         if not reverse.is_exhausted():
             expand(reverse, 0)
-        if meeting is None and not forward.is_exhausted():
+        if not (meetings and enough_paths()) and not forward.is_exhausted():
+            if first_meeting_time is not None:
+                expansions_since_meeting += 1
             expand(forward, 1)
 
     end_time = time.time()
-    print("Meeting Link: ", meeting)
-    left_path = forward.get_path(meeting)
-    right_path = reverse.get_path(meeting)
 
-    # right path runs end -> meeting; flip it and drop the duplicate meeting node
-    right_path_reversed = right_path[::-1][1:]
+    def build_path(meeting):
+        left_path = forward.get_path(meeting)
+        right_path = reverse.get_path(meeting)
+        # right path runs end -> meeting; flip it and drop the duplicate meeting node
+        return left_path + right_path[::-1][1:]
 
-    full_path = left_path + right_path_reversed
+    unique = {}
+    for m in meetings:
+        path = build_path(m)
+        unique.setdefault(tuple(path), path)
+    all_paths = sorted(unique.values(), key=len)
+    shortest = len(all_paths[0])
+    # keep routes no more than one click longer than the best
+    all_paths = [p for p in all_paths if len(p) <= shortest + 1][:MAX_PATHS]
+    print("Meeting Links: ", [url_to_title(p[len(p) // 2]) for p in all_paths])
+
+    full_path = all_paths[0]
     clicks = len(full_path) - 1
     message = f"Found a {clicks}-click path in {round(end_time - start_time, 2)} seconds"
-    return [full_path, message]
+    if len(all_paths) > 1:
+        message += f" (plus {len(all_paths) - 1} alternative route{'s' if len(all_paths) > 2 else ''})"
+    return [full_path, message, all_paths]

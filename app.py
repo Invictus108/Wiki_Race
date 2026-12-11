@@ -23,15 +23,16 @@ def run_job(job_id, start, end):
         job["progress"] = info
 
     try:
-        path, message = race(start, end, progress=progress)
+        path, message, all_paths = race(start, end, progress=progress)
         job["result"] = {
             "ok": bool(path),
             "message": message,
             "steps": [{"title": url_to_title(url), "url": url} for url in path],
+            "paths": [[{"title": url_to_title(url), "url": url} for url in p] for p in all_paths],
         }
     except Exception as e:  # never leave the page polling forever
         print(f"Race failed: {e!r}")
-        job["result"] = {"ok": False, "message": "Something went wrong talking to Wikipedia. Please try again.", "steps": []}
+        job["result"] = {"ok": False, "message": "Something went wrong talking to Wikipedia. Please try again.", "steps": [], "paths": []}
     job["done"] = True
     job["finished_at"] = time.time()
 
