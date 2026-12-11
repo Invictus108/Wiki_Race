@@ -25,3 +25,13 @@ This project is a Python Flask web application that utilizes **double-ended Brea
    cd wikipedia-path-finder
    pip install -r requirements.txt
    flask run
+   ```
+
+### Wikipedia API access
+
+Wikipedia requires a descriptive User-Agent, and clients without contact info in it are limited to about 10 requests/minute. Set `WIKIRACE_CONTACT` to a URL or email to get the normal limit of 200 requests/minute:
+
+```bash
+export WIKIRACE_CONTACT="https://github.com/your-username/wikipedia-path-finder"   # PowerShell: $env:WIKIRACE_CONTACT="..."
+flask run
+```
