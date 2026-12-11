@@ -29,9 +29,12 @@ This project is a Python Flask web application that utilizes **double-ended Brea
 
 ### Wikipedia API access
 
-Wikipedia requires a descriptive User-Agent, and clients without contact info in it are limited to about 10 requests/minute. Set `WIKIRACE_CONTACT` to a URL or email to get the normal limit of 200 requests/minute:
+Wikipedia requires a descriptive User-Agent with contact info; without it, clients are limited to about 10 requests/minute. The app sends this repo's URL by default. To use your own contact (URL or email), set `WIKIRACE_CONTACT` before starting the app.
+
+### Deploying
+
+Races run in a background thread and the page polls for progress, so long searches don't hit HTTP timeouts. Job state is kept in memory, so run gunicorn with **one worker** (use threads for concurrency):
 
 ```bash
-export WIKIRACE_CONTACT="https://github.com/your-username/wikipedia-path-finder"   # PowerShell: $env:WIKIRACE_CONTACT="..."
-flask run
+gunicorn -w 1 --threads 8 app:app
 ```

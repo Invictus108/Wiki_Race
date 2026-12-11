@@ -125,6 +125,8 @@
         }
         @keyframes spin { to { transform: rotate(360deg); } }
 
+        #status { color: var(--text); font-weight: 500; overflow-wrap: anywhere; }
+        .stats { font-size: .85rem; margin-top: 4px; font-variant-numeric: tabular-nums; }
         .result { margin-top: 28px; }
         .result h2 { font-size: 1.05rem; font-weight: 600; margin: 0 0 16px; }
         .error { padding: 14px 16px; border-radius: 10px; background: var(--danger-soft); color: var(--danger); }
@@ -171,14 +173,14 @@
             <div class="field">
                 <label for="start">Start</label>
                 <input autocomplete="off" autofocus id="start" name="start" type="text"
-                       placeholder="e.g. Pizza" value="{{ start }}" required>
+                       placeholder="e.g. Pizza" required>
                 <ul class="suggestions" data-for="start"></ul>
             </div>
             <button class="swap" type="button" id="swap" title="Swap start and target" aria-label="Swap">&#8644;</button>
             <div class="field">
                 <label for="end">Target</label>
                 <input autocomplete="off" id="end" name="end" type="text"
-                       placeholder="e.g. Albert Einstein" value="{{ end }}" required>
+                       placeholder="e.g. Albert Einstein" required>
                 <ul class="suggestions" data-for="end"></ul>
             </div>
         </div>
@@ -189,29 +191,12 @@
 
         <div class="loading" id="loading">
             <div class="spinner"></div>
-            Searching from both ends&hellip; <span id="elapsed">0</span>s
+            <div id="status">Searching from both ends&hellip;</div>
+            <div class="stats"><span id="elapsed">0</span>s elapsed<span id="counts"></span></div>
         </div>
     </form>
 
-    {% if message %}
-    <section class="result" id="result">
-        {% if error %}
-            <div class="error">{{ message }}</div>
-        {% else %}
-            <h2>{{ message }}</h2>
-            <ol class="path">
-                {% for step in steps %}
-                <li>
-                    <a href="{{ step.url }}" target="_blank" rel="noopener">
-                        {{ step.title }}
-                        <small>{% if loop.first %}start{% elif loop.last %}target{% else %}click {{ loop.index0 }}{% endif %} &#8599;</small>
-                    </a>
-                </li>
-                {% endfor %}
-            </ol>
-        {% endif %}
-    </section>
-    {% endif %}
+    <section class="result" id="result" hidden></section>
 </main>
 
 <footer>Bidirectional BFS over the live Wikipedia link graph</footer>
@@ -221,16 +206,68 @@
     const startInput = document.getElementById('start');
     const endInput = document.getElementById('end');
 
-    // Loading state while the server searches
-    form.addEventListener('submit', () => {
-        document.getElementById('go').disabled = true;
-        document.getElementById('loading').classList.add('show');
-        const result = document.getElementById('result');
-        if (result) result.remove();
+    const goBtn = document.getElementById('go');
+    const loading = document.getElementById('loading');
+    const resultEl = document.getElementById('result');
+    const esc = t => { const d = document.createElement('div'); d.textContent = t; return d.innerHTML; };
+    let ticker = null;
+
+    function showResult(result) {
+        resultEl.hidden = false;
+        if (!result.ok) {
+            resultEl.innerHTML = `<div class="error">${esc(result.message)}</div>`;
+            return;
+        }
+        const last = result.steps.length - 1;
+        resultEl.innerHTML = `<h2>${esc(result.message)}</h2><ol class="path">` +
+            result.steps.map((s, i) => `<li><a href="${encodeURI(decodeURI(s.url))}" target="_blank" rel="noopener">${esc(s.title)}
+                <small>${i === 0 ? 'start' : i === last ? 'target' : 'click ' + i} &#8599;</small></a></li>`).join('') +
+            '</ol>';
+    }
+
+    function finish() {
+        clearInterval(ticker);
+        goBtn.disabled = false;
+        loading.classList.remove('show');
+    }
+
+    form.addEventListener('submit', async e => {
+        e.preventDefault();
+        goBtn.disabled = true;
+        resultEl.hidden = true;
+        document.getElementById('status').textContent = 'Starting…';
+        document.getElementById('counts').textContent = '';
+        loading.classList.add('show');
         const t0 = Date.now();
-        setInterval(() => {
+        clearInterval(ticker);
+        ticker = setInterval(() => {
             document.getElementById('elapsed').textContent = Math.floor((Date.now() - t0) / 1000);
         }, 250);
+
+        try {
+            const res = await fetch('/api/race', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ start: startInput.value, end: endInput.value })
+            });
+            const job = await res.json();
+            if (!res.ok) throw new Error(job.error);
+
+            while (true) {
+                await new Promise(r => setTimeout(r, 700));
+                const poll = await fetch('/api/race/' + job.id);
+                const state = await poll.json();
+                if (!poll.ok) throw new Error(state.error);
+                if (state.done) { finish(); showResult(state.result); return; }
+                const p = state.progress || {};
+                document.getElementById('status').textContent = p.status || 'Searching…';
+                if (p.explored) document.getElementById('counts').textContent =
+                    ` · ${p.explored} pages expanded · ${p.seen.toLocaleString()} articles seen`;
+            }
+        } catch (err) {
+            finish();
+            showResult({ ok: false, message: err.message || 'Could not reach the server.' });
+        }
     });
 
     document.getElementById('swap').addEventListener('click', () => {

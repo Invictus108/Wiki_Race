@@ -93,7 +93,7 @@ WIKI_PREFIX = f"https://{LANG}.wikipedia.org/wiki/"
 # Set WIKIRACE_CONTACT to a URL or email (e.g. your GitHub repo) to get the
 # normal 200 requests/min limit.
 # See https://www.mediawiki.org/wiki/Wikimedia_APIs/Rate_limits
-CONTACT = os.environ.get("WIKIRACE_CONTACT", "").strip()
+CONTACT = os.environ.get("WIKIRACE_CONTACT", "https://github.com/Invictus108/Wiki_Race").strip()
 USER_AGENT = (
     f"WikiRace/1.0 ({CONTACT}) python-requests/{requests.__version__}"
     if CONTACT
@@ -109,7 +109,7 @@ MIN_REQUEST_INTERVAL = 0.35
 MAX_CONTINUE_PAGES = 20
 
 # Give up on a race after this many seconds
-TIME_LIMIT = 120
+TIME_LIMIT = 600
 
 SESSION = requests.Session()
 SESSION.headers.update({"User-Agent": USER_AGENT, "Accept-Encoding": "gzip"})
@@ -219,24 +219,26 @@ class wikiracer:
 
 
     def search(self):
-        arr = []
-
+        """Expand the next node in the queue. Yields the newly discovered links
+        one API page (up to 500 links) at a time, so the caller can check for a
+        meeting point without waiting for every page of a heavily linked article."""
         current = self.queue.pop_left()
 
         if self.reverse:
-            links = self.get_backlinks(current)
+            pages = self.get_backlinks(current)
         else:
-            links = self.get_links(current)
+            pages = self.get_links(current)
 
-        for link in links:
-            if link not in self.visited:
-                self.path[link] = self.path[current] + [link]
+        for links in pages:
+            arr = []
+            for link in links:
+                if link not in self.visited:
+                    self.path[link] = self.path[current] + [link]
 
-                self.visited.add(link)
-                arr.append(link)
-                self.queue.append_right(link)
-
-        return arr
+                    self.visited.add(link)
+                    arr.append(link)
+                    self.queue.append_right(link)
+            yield arr
 
     def is_exhausted(self):
         return self.queue.get_count() == 0
@@ -245,9 +247,9 @@ class wikiracer:
         return self.path[link]
 
     def get_links(self, page_url):
-        """Articles that page_url links to."""
+        """Articles that page_url links to, yielded one API page at a time."""
         if page_url is None:
-            return []
+            return
 
         params = {
             "action": "query",
@@ -257,27 +259,25 @@ class wikiracer:
             "pllimit": "max",
         }
 
-        forward_links = []
         for _ in range(MAX_CONTINUE_PAGES):
             data = api_get(params)
             if data is None:
-                break
+                return
 
+            forward_links = []
             for page in data.get("query", {}).get("pages", []):
                 for link in page.get("links", []):
                     forward_links.append(title_to_url(link["title"]))
+            yield forward_links
 
-            if "continue" in data:
-                params.update(data["continue"])
-            else:
-                break
-
-        return forward_links
+            if "continue" not in data:
+                return
+            params.update(data["continue"])
 
     def get_backlinks(self, page_url):
-        """Articles that link to page_url."""
+        """Articles that link to page_url, yielded one API page at a time."""
         if page_url is None:
-            return []
+            return
 
         params = {
             "action": "query",
@@ -287,27 +287,29 @@ class wikiracer:
             "blnamespace": "0",  # Limit to the main namespace to exclude talk pages, user pages, etc.
         }
 
-        backlinks = []
         for _ in range(MAX_CONTINUE_PAGES):
             data = api_get(params)
             if data is None:
-                break
+                return
 
-            for link in data.get("query", {}).get("backlinks", []):
-                backlinks.append(title_to_url(link["title"]))
+            backlinks = [title_to_url(link["title"]) for link in data.get("query", {}).get("backlinks", [])]
+            yield backlinks
 
-            if "continue" in data:
-                params.update(data["continue"])
-            else:
-                break
-
-        return backlinks
+            if "continue" not in data:
+                return
+            params.update(data["continue"])
 
 
-def race(start, end, time_limit=TIME_LIMIT):
-    """Returns [path_urls, message]. path_urls is empty if no path was found."""
+def race(start, end, time_limit=TIME_LIMIT, progress=None):
+    """Returns [path_urls, message]. path_urls is empty if no path was found.
+    progress, if given, is called with a dict of stats as the search runs."""
     start_time = time.time()
 
+    def report(status, **extra):
+        if progress:
+            progress({"status": status, "elapsed": round(time.time() - start_time, 1), **extra})
+
+    report("Looking up articles")
     start = resolve_page(start)
     if start is None:
         return [[], "Couldn't find the start article on Wikipedia."]
@@ -326,6 +328,26 @@ def race(start, end, time_limit=TIME_LIMIT):
     # Seed with the endpoints so a direct link (start -> end) is detected.
     hash = {start: 1, end: 0}
     meeting = None
+    expanded = [0, 0]  # pages expanded by reverse, forward
+
+    def expand(racer, side):
+        """Run one search step for a side, checking for a meeting point after
+        every batch of links. side: 0 = reverse, 1 = forward."""
+        nonlocal meeting
+        expanded[side] += 1
+        current = racer.queue.peek_left()
+        report(f"{'Backward' if side == 0 else 'Forward'}: {url_to_title(current)}",
+               explored=sum(expanded), seen=len(hash))
+        for batch in racer.search():
+            for link in batch:
+                if link not in hash:
+                    hash[link] = side
+                elif hash[link] != side:
+                    # seen by the other side -> meeting point
+                    meeting = link
+                    return
+            if time.time() - start_time > time_limit:
+                return
 
     while meeting is None:
         if forward.is_exhausted() and reverse.is_exhausted():
@@ -333,32 +355,10 @@ def race(start, end, time_limit=TIME_LIMIT):
         if time.time() - start_time > time_limit:
             return [[], f"Gave up after {time_limit} seconds without finding a path."]
 
-        # get list of links
-        out1 = reverse.search()
-
-        # add links to hash and identify convergence points
-        for link1 in out1:
-            if link1 not in hash:
-                # 0 for reverse
-                hash[link1] = 0
-            elif hash[link1] == 1:
-                # if value is one it was added by forward and this is thefore a meeting point
-                meeting = link1
-                break
-
-        if meeting is not None:
-            break
-
-        out2 = forward.search()
-
-        for link2 in out2:
-            if link2 not in hash:
-                # 1 for forward
-                hash[link2] = 1
-            elif hash[link2] == 0:
-                # if value is 0 than it was added by reverse and is therfore a meeting point
-                meeting = link2
-                break
+        if not reverse.is_exhausted():
+            expand(reverse, 0)
+        if meeting is None and not forward.is_exhausted():
+            expand(forward, 1)
 
     end_time = time.time()
     print("Meeting Link: ", meeting)
